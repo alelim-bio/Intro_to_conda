@@ -1,125 +1,144 @@
-# Introduction to Conda
+# Introduction to conda for bioinformatics
 
-This repository provides an introduction to Conda, a popular package and environment management system used in data science and scientific computing. The README.md file contains information about Conda, code snippets, and an example of creating a Conda environment in a SLURM environment.
+How to install conda, set it up for bioinformatics software, keep environments reproducible, and use them in SLURM jobs on an HPC cluster.
 
-- [About Conda](#about-conda)
-- [Installation](#installation)
-- [Basic Usage](#basic-usage)
-- [Example: Creating a Conda Environment in a SLURM Environment](#example-creating-a-conda-environment-in-a-slurm-environment)
-- [Notes and Tips](#notes-and-tips)
-- [Additional Resources](#additional-resources)
+- [Install](#install)
+- [Channels](#channels)
+- [Environments](#environments)
+- [Reproducibility](#reproducibility)
+- [Using conda in SLURM jobs](#using-conda-in-slurm-jobs)
+- [HPC housekeeping](#hpc-housekeeping)
+- [pixi: per-project environments with a lockfile](#pixi-per-project-environments-with-a-lockfile)
+- [Further reading](#further-reading)
 
-## About Conda
+## Install
 
-Conda is an open-source package management system and environment management system. It allows you to create and manage isolated environments with different versions of Python and multiple packages, ensuring reproducibility and eliminating dependency conflicts. Conda is widely used in the data science and scientific computing communities due to its flexibility and ease of use.
+Use [Miniforge](https://github.com/conda-forge/miniforge). It is a minimal installer whose only default channel is conda-forge, and it includes `mamba`.
 
-## Installation
-
-To install Conda, follow the official installation guide for your operating system:
-
-- [Conda Installation Guide](https://docs.conda.io/projects/conda/en/latest/user-guide/install/index.html)
-- [HPCC SLURM Installation Example](./install_example)
-
-## Basic Usage
-
-### Create a Conda Environment
-
-To create a new Conda environment, use the `conda create` command:
-
-```shell
-conda create --name myenv
+```bash
+curl -L -O "https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-$(uname)-$(uname -m).sh"
+bash "Miniforge3-$(uname)-$(uname -m).sh" -b -p "$HOME/miniforge3"
+"$HOME/miniforge3/bin/conda" init bash
 ```
 
-This will create a new environment named myenv with the default Python version and minimal packages.
+Open a new shell afterwards. On a cluster with a small home quota, install to project storage instead of `$HOME` (change `-p`).
 
-### Activate a Conda Environment
+**Why not Anaconda or Miniconda?** Both default to Anaconda's `defaults` channel. Anaconda's terms of service require a paid licence for organisations with 200 or more employees using that channel, and Anaconda has applied this to universities and research institutes. conda-forge and Bioconda are community channels and are not covered. Check your institution's policy before using `defaults`.
 
-To activate a Conda environment, use the `conda activate` command:
+## Channels
 
-```shell
-conda activate myenv
+Bioconda packages are built against conda-forge, so set the channels once in this order, with strict priority (the configuration the [Bioconda docs](https://bioconda.github.io/) give):
+
+```bash
+conda config --add channels bioconda
+conda config --add channels conda-forge
+conda config --set channel_priority strict
+conda config --show channels   # conda-forge first, then bioconda
 ```
 
-### Install Packages
+Mixing in `defaults` causes most of the "unsatisfiable" solves and broken shared libraries people hit with bioinformatics tools.
 
-To install packages in a Conda environment, use the `conda install` command:
+## Environments
 
-```shell
-conda install numpy pandas matplotlib
+Leave `base` alone and create one environment per project or tool set:
+
+```bash
+conda create -n qc fastqc multiqc
+conda activate qc
+conda install seqkit          # add to the active environment
+conda deactivate
+conda env list
+conda env remove -n qc
 ```
 
-This will install the numpy, pandas, and matplotlib packages into the active environment.
+Since conda 23.10 the solver is libmamba by default, so `conda` and `mamba` solve at similar speed; `mamba` remains available as a drop-in command.
 
-### Export and Share Environments
+Prefer an `environment.yml` checked into the project over installing packages one by one:
 
-To export the current environment to a YAML file, use the `conda env export` command:
-
-```shell
-conda env export > environment.yml
+```yaml
+name: rnaseq
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.12
+  - salmon
+  - fastqc
+  - multiqc
+  - pandas
 ```
 
-This will create a file named environment.yml containing a list of all packages and their versions in the current environment.
-
-To create a new environment from an exported YAML file, use the `conda env create` command:
-
-```shell
+```bash
 conda env create -f environment.yml
+conda env update -f environment.yml --prune   # after editing the file
 ```
 
-This will create a new environment based on the specifications in the YAML file.
+## Reproducibility
 
-## Example: Creating a Conda Environment in a SLURM Environment
+There are two kinds of export, and they answer different questions.
 
-Here's an example of creating a Conda environment in a SLURM environment using a shell script:
+```bash
+# What I asked for: portable across Linux and macOS, re-solved on install
+conda env export --from-history > environment.yml
 
-```shell
+# Exactly what is installed, with build strings: reproducible on the same OS only
+conda env export > environment.lock.yml
+```
+
+A plain `conda env export` from Linux usually fails to install on a Mac, because builds like `libgcc-ng` do not exist there. For exact, cross-platform locks use [conda-lock](https://github.com/conda/conda-lock) or [pixi](#pixi-per-project-environments-with-a-lockfile), and keep the lock file with the analysis.
+
+## Using conda in SLURM jobs
+
+Create the environment once, on a login node or in an interactive job, not inside every batch job. Then activate it in the job script:
+
+```bash
 #!/bin/bash
-#SBATCH --job-name=myjob
-#SBATCH --output=myjob.out
-#SBATCH --error=myjob.err
-#SBATCH --partition=your_partition
-#SBATCH --nodes=1
-#SBATCH --ntasks-per-node=1
-#SBATCH --cpus-per-task=4
-#SBATCH --mem-per-cpu=2GB
-#SBATCH --time=1:00:00
+#SBATCH --job-name=salmon_quant
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=16G
+#SBATCH --time=02:00:00
+#SBATCH --output=%x_%j.out
 
-# Load Conda module
-module load anaconda
+set -euo pipefail
 
-# Create and activate Conda environment
-conda create --name myenv
-conda activate myenv
+# Batch scripts run in a non-interactive shell that does not read ~/.bashrc,
+# so `conda activate` is undefined until the shell hook is loaded.
+eval "$("$HOME/miniforge3/bin/conda" shell.bash hook)"
+conda activate rnaseq
 
-# Install required packages
-conda install numpy pandas matplotlib
-
-# Run your script or command
-python myscript.py
+salmon quant -i index/ -l A -1 R1.fastq.gz -2 R2.fastq.gz \
+    -p "${SLURM_CPUS_PER_TASK}" -o quant/sample1
 ```
 
-## Notes and Tips
+If your cluster provides conda as a module, replace the `eval` line with the `module load` command your site documents, followed by `eval "$(conda shell.bash hook)"`.
 
-- Use Conda environments to isolate and manage your project dependencies, making it easier to reproduce your work across different environments.
-- When working on a team or sharing your code, provide an
+For a single command, `conda run -n rnaseq salmon ...` avoids activation altogether.
 
- environment YAML file (environment.yml) to ensure consistent setups across collaborators.
-- Regularly update your Conda installation and packages using the `conda update` command to benefit from the latest features and bug fixes.
-- Conda supports creating environments for different programming languages, including Python, R, and Julia.
-- You can create and manage environments with specific versions of Python and other packages to ensure compatibility with your code.
+## HPC housekeeping
 
-## Additional Resources
+The package cache and environments grow quickly, and home directories on clusters are small. Point both at project storage:
 
-- [Conda User Guide](https://docs.conda.io/projects/conda/en/latest/user-guide/index.html)
-- [Conda Cheat Sheet](https://docs.conda.io/projects/conda/en/latest/user-guide/cheatsheet.html)
+```bash
+conda config --add pkgs_dirs /path/to/project/conda/pkgs
+conda config --add envs_dirs /path/to/project/conda/envs
+conda clean --all        # remove cached tarballs and unused packages
+```
 
-Feel free to explore this repository and refer to the code snippets and examples as you learn and work with Conda. If you have any questions or suggestions, feel free to open an issue or reach out to me.
+## pixi: per-project environments with a lockfile
 
-Happy Conda-ing!
+[pixi](https://pixi.sh) uses the same conda-forge and Bioconda packages but keeps the environment inside the project directory and writes a lock file on every change, which makes the reproducibility step automatic:
 
+```bash
+pixi init --channel conda-forge --channel bioconda
+pixi add samtools python=3.12
+pixi run samtools --version
+```
 
-5. Use a consistent and visually pleasing formatting style, such as using bold or italic text for emphasis, when necessary.
+Commit `pixi.toml` and `pixi.lock`; a collaborator runs `pixi install` and gets the identical environment on Linux, macOS or Windows.
 
-6. Consider adding relevant images or diagrams to visually illustrate concepts or steps, if applicable.
+## Further reading
 
-Remember to keep the README concise, clear, and easy to read, as it serves as an introduction and guide for users of your repository.
+- [conda user guide](https://docs.conda.io/projects/conda/en/latest/user-guide/index.html) and [cheat sheet](https://docs.conda.io/projects/conda/en/latest/user-guide/cheatsheet.html)
+- [Bioconda](https://bioconda.github.io/)
+- [conda-forge documentation](https://conda-forge.org/docs/)
+- [pixi documentation](https://pixi.sh)
